@@ -77,7 +77,7 @@ $line.Fill=New-Object System.Windows.Media.SolidColorBrush ([System.Windows.Medi
 $line.LineSmoothness=0
 (Control 'DashboardChart').Series.Add($line)
 $axis = New-Object LiveCharts.Wpf.Axis
-$axis.Title='Buổi tập (minh họa)'; $axis.Labels=@('Buổi 1','Buổi 2','Buổi 3','Buổi 4','Buổi 5','Buổi 6')
+$axis.Title='Buổi tập (minh họa)'; $axis.Labels=[string[]]@('Buổi 1','Buổi 2','Buổi 3','Buổi 4','Buổi 5','Buổi 6')
 (Control 'DashboardChart').AxisX.Add($axis)
 $yAxis=New-Object LiveCharts.Wpf.Axis
 $yAxis.Title='ROM (°)'; $yAxis.MinValue=60; $yAxis.MaxValue=140
