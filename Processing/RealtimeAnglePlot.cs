@@ -7,7 +7,7 @@ using System.Windows.Media;
 namespace AngleMonitorWPF.Realtime
 {
     // The live plot is one WPF drawing, independent of the historical LiveCharts
-    // series. Each contiguous span has its own fill and straight-line stroke.
+    // series. Each contiguous span has its own fill and bounded Bézier stroke.
     public sealed class RealtimeAnglePlot : FrameworkElement
     {
         private static readonly Pen Wave = MakePen("#2563EB", 3);
@@ -18,6 +18,8 @@ namespace AngleMonitorWPF.Realtime
         private static readonly Pen Lower = MakePen("#10B981", 1.5, true);
         private static readonly Typeface Typeface = new Typeface("Segoe UI");
         private static readonly string[] Labels = { "0", "20", "40", "60", "80", "100", "120", "140" };
+        private readonly double[] displayAngles = new double[TrainingCapture.Capacity];
+        private readonly double[] slopes = new double[TrainingCapture.Capacity];
         private PlotSample[] samples;
         private int count;
         private double end, upper, lower;
@@ -68,6 +70,7 @@ namespace AngleMonitorWPF.Realtime
             dc.PushClip(new RectangleGeometry(bounds));
             if (count > 0)
             {
+                LiveAngleDisplay.PrepareCurve(samples, count, displayAngles, slopes);
                 var fill = new StreamGeometry();
                 var stroke = new StreamGeometry();
                 using (var area = fill.Open())
@@ -84,19 +87,27 @@ namespace AngleMonitorWPF.Realtime
                             area.LineTo(new Point(point.X, bounds.Bottom), false, false);
                             drawing = false;
                         }
-                        point = new Point(bounds.Right - (end - sample.Time) * bounds.Width / 10, Y(bounds, sample.Angle));
+                        var next = new Point(bounds.Right - (end - sample.Time) * bounds.Width / 10,
+                            Y(bounds, displayAngles[i]));
                         if (!drawing)
                         {
-                            area.BeginFigure(new Point(point.X, bounds.Bottom), true, true);
-                            area.LineTo(point, false, false);
-                            line.BeginFigure(point, false, false);
+                            area.BeginFigure(new Point(next.X, bounds.Bottom), true, true);
+                            area.LineTo(next, false, false);
+                            line.BeginFigure(next, false, false);
                             drawing = true;
                         }
                         else
                         {
-                            area.LineTo(point, false, false);
-                            line.LineTo(point, true, false);
+                            double third = (sample.Time - samples[i - 1].Data.Time) / 3;
+                            double thirdWidth = (next.X - point.X) / 3;
+                            var first = new Point(point.X + thirdWidth,
+                                Y(bounds, displayAngles[i - 1] + slopes[i - 1] * third));
+                            var second = new Point(next.X - thirdWidth,
+                                Y(bounds, displayAngles[i] - slopes[i] * third));
+                            area.BezierTo(first, second, next, false, true);
+                            line.BezierTo(first, second, next, true, true);
                         }
+                        point = next;
                     }
                     if (drawing) area.LineTo(new Point(point.X, bounds.Bottom), false, false);
                 }

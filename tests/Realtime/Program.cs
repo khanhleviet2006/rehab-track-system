@@ -20,6 +20,8 @@ internal static class Program
         Test("ESP32 boot ID, legacy restart, sequence and millis wrap", RestartAndWrap);
         Test("count old peak/valley cycle only on continuous samples", Repetitions);
         Test("capture preserves raw values and session time across gaps", CaptureContinuity);
+        Test("display smooths noise, floors negatives and respects gaps without changing raw data", DisplayCurve);
+        Test("display Bézier controls stay between adjacent angles with irregular timing", DisplayCurveBounds);
         Test("ring overflow retains latest while preserving analysis samples", RingOverflow);
         Test("silence -> interrupted -> reconnect -> same capture", () => LinkLifecycle(false));
         Test("cancel while reconnecting stops read loop and disposes COM", () => LinkLifecycle(true));
@@ -139,6 +141,56 @@ internal static class Program
         string json = System.Text.Json.JsonSerializer.Serialize(capture.Samples);
         Check(json.Contains("\"Time\":0") && json.Contains("\"Angle\":0"));
         Check(json.Contains("\"Discontinuity\":true"));
+    }
+
+    private static void DisplayCurve()
+    {
+        var capture = new TrainingCapture(40, 5);
+        Add(capture, -29, 0);
+        Add(capture, 65, 0.02);
+        Add(capture, 42, 0.04);
+        Add(capture, 130, 0.06, true);
+        Add(capture, 80, 0.08);
+        var points = new PlotSample[TrainingCapture.Capacity];
+        int count = capture.Read(points, null).Count;
+        var angles = new double[count];
+        var slopes = new double[count];
+
+        LiveAngleDisplay.PrepareCurve(points, count, angles, slopes);
+
+        Check(LiveAngleDisplay.Nonnegative(-29) == 0 && LiveAngleDisplay.Nonnegative(42) == 42);
+        Check(angles[0] == 0 && angles[1] < 65 && angles[1] > 42, "Display spike was not softened");
+        Check(angles[2] == 42 && angles[3] == 130 && angles[4] == 80, "Smoothing crossed a gap or delayed the latest point");
+        Check(slopes[2] < 0 && slopes[3] < 0, "Tangents crossed a gap");
+        Check(capture.Samples[0].Angle == -29 && capture.Samples[1].Angle == 65 && capture.Samples[3].Discontinuity);
+    }
+
+    private static void DisplayCurveBounds()
+    {
+        var capture = new TrainingCapture(40, 5);
+        Add(capture, -12, 0);
+        Add(capture, -4, 0.013);
+        Add(capture, 52, 0.031);
+        Add(capture, 99, 0.078);
+        Add(capture, 32, 0.130);
+        Add(capture, 33, 0.131);
+        var points = new PlotSample[TrainingCapture.Capacity];
+        int count = capture.Read(points, null).Count;
+        var angles = new double[count];
+        var slopes = new double[count];
+
+        LiveAngleDisplay.PrepareCurve(points, count, angles, slopes);
+
+        for (int i = 1; i < count; i++)
+        {
+            double step = (points[i].Data.Time - points[i - 1].Data.Time) / 3;
+            double first = angles[i - 1] + slopes[i - 1] * step;
+            double second = angles[i] - slopes[i] * step;
+            double min = Math.Min(angles[i - 1], angles[i]);
+            double max = Math.Max(angles[i - 1], angles[i]);
+            Check(min >= 0 && first >= min && first <= max && second >= min && second <= max,
+                "Curve controls would create a false peak or dip");
+        }
     }
 
     private static void RingOverflow()

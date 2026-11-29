@@ -191,6 +191,7 @@
     <Compile Include="Communication\BluetoothSppConnection.cs" />
     <Compile Include="Processing\TrainingCapture.cs" />
     <Compile Include="Processing\RealtimeAnglePlot.cs" />
+    <Compile Include="Processing\LiveAngleDisplay.cs" />
     <Compile Include="Rom\RomModels.cs" />
     <Compile Include="Rom\RomMilestoneService.cs" />
     <Compile Include="Rom\PasswordHasher.cs" />

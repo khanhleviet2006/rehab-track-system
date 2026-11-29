@@ -7,6 +7,7 @@
   <ItemGroup>
     <Compile Include="../../Communication/*.cs" Link="Communication/%(Filename)%(Extension)" />
     <Compile Include="../../Processing/TrainingCapture.cs" Link="TrainingCapture.cs" />
+    <Compile Include="../../Processing/LiveAngleDisplay.cs" Link="LiveAngleDisplay.cs" />
     <Compile Include="../../RehabSession.cs" Link="RehabSession.cs" />
     <PackageReference Include="System.IO.Ports" Version="8.0.0" />
     <PackageReference Include="System.Management" Version="8.0.0" />

@@ -178,7 +178,7 @@ namespace AngleMonitorWPF
             }
             if (snapshot.Count > 0)
             {
-                txtAngle.Text = snapshot.Latest.Data.Angle.ToString("F0");
+                txtAngle.Text = LiveAngleDisplay.Nonnegative(snapshot.Latest.Data.Angle).ToString("F0");
                 if (snapshot.Latest.Received != lastUiSample)
                 {
                     lastUiSample = snapshot.Latest.Received;
@@ -379,11 +379,6 @@ namespace AngleMonitorWPF
         private void btnOpenAnalysis_Click(object sender, RoutedEventArgs e)
         {
             new AnalysisTab(patientId, null) { Owner = this }.ShowDialog();
-        }
-
-        private async void OpenDoctorWorkspace_Click(object sender, RoutedEventArgs e)
-        {
-            await DoctorWorkspaceWindow.OpenAsync(this, patientId);
         }
 
         private void btnBack_Click(object sender, RoutedEventArgs e)
