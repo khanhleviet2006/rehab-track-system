@@ -7,6 +7,7 @@ using System.Text.RegularExpressions;
 using System.Threading.Tasks;
 using System.Threading;
 using AngleMonitorWPF.Rom;
+using AngleMonitorWPF;
 
 internal static class Program
 {
@@ -41,6 +42,12 @@ internal static class Program
         Test("invalid quality is insufficient", () => { var e=TwoCycles(); e.QualityValid=false; Equal(AssessmentStatus.InsufficientEvidence,RomMilestoneService.Evaluate(Goal(),e).Status); });
         Test("movement mismatch is insufficient", () => { var e=TwoCycles(); e.MovementType=MovementType.ElbowExtension; Equal(AssessmentStatus.InsufficientEvidence,RomMilestoneService.Evaluate(Goal(),e).Status); });
         Test("sample gaps cannot prove hold", () => { var e=TwoCycles(); e.Samples[2].Time+=10; Equal(AssessmentStatus.InsufficientEvidence,RomMilestoneService.Evaluate(Goal(),e).Status); });
+        Test("explicit sequence gap prevents a ROM assessment despite short timestamps", () =>
+        {
+            var evidence = TwoCycles();
+            evidence.Samples[2].Discontinuity = true;
+            Equal(AssessmentStatus.InsufficientEvidence, RomMilestoneService.Evaluate(Goal(), evidence).Status);
+        });
         Test("duplicate timestamps rejected", () => { var e=TwoCycles(); e.Samples[2].Time=e.Samples[1].Time; Equal(AssessmentStatus.InsufficientEvidence,RomMilestoneService.Evaluate(Goal(),e).Status); });
         Test("negative / nonfinite angles insufficient", () => { var e=TwoCycles(); e.Samples[2].Angle=-1; Equal(AssessmentStatus.InsufficientEvidence,RomMilestoneService.Evaluate(Goal(),e).Status); e.Samples[2].Angle=double.NaN; Equal(AssessmentStatus.InsufficientEvidence,RomMilestoneService.Evaluate(Goal(),e).Status); });
         Test("extension deficit uses decreasing angles", () => { var g=Goal(); g.MovementType=MovementType.ElbowExtension; g.MeasurementConvention=MeasurementConvention.ExtensionDeficit; g.TargetAngle=5; var e=Evidence(30,5,4,30,5,3,30); e.MovementType=g.MovementType; e.Convention=g.MeasurementConvention; Equal(AssessmentStatus.MeasuredAchieved,RomMilestoneService.Evaluate(g,e).Status); Equal(false,RomMilestoneService.AngleMeets(g,100)); });
@@ -186,6 +193,28 @@ internal static class Program
             });
             Test("SQL patient session cannot confirm", () => Throws<UnauthorizedAccessException>(()=>repo.SaveConfirmations(1,new[]{Change(load(),false)},new DoctorSession(1,"Patient","Patient"))));
             Test("SQL deactivated doctor cannot change confirmations", () => { Execute(connection,"UPDATE dbo.DoctorAccounts SET IsActive=0 WHERE DoctorId=1"); Throws<UnauthorizedAccessException>(()=>repo.SaveConfirmations(1,new[]{Change(load(),false)},doctor)); Execute(connection,"UPDATE dbo.DoctorAccounts SET IsActive=1 WHERE DoctorId=1"); });
+            Test("SQL completed realtime session persists raw points and deduplicates retry", () =>
+            {
+                var start = new DateTime(2026, 5, 1, 8, 0, 0);
+                var trace = new[]
+                {
+                    new SessionDataPoint { Time = 0, Angle = 0 },
+                    new SessionDataPoint { Time = 0.02, Angle = 125.12 },
+                    new SessionDataPoint { Time = 0.06, Angle = 121.01, Discontinuity = true }
+                };
+                string json = System.Text.Json.JsonSerializer.Serialize(trace);
+                Func<Task> save = () => TrainingSessionStore.InsertCompletedSessionAsync(factory, 3, start, start.AddSeconds(8), 1, 125.1, 82.0, json);
+                Task.WhenAll(save(), save()).GetAwaiter().GetResult();
+                Equal(1, Scalar(connection, "SELECT COUNT(*) FROM dbo.TrainingSessions WHERE UserId=3 AND TotalReps=1 AND PeakROM=125.1"));
+                using (var c = factory())
+                using (var cmd = new SqlCommand("SELECT ChartDataJson FROM dbo.TrainingSessions WHERE UserId=3 AND TotalReps=1", c))
+                {
+                    c.Open();
+                    string saved = (string)cmd.ExecuteScalar();
+                    Equal(json, saved);
+                    Equal(true, System.Text.Json.JsonSerializer.Deserialize<List<RomSample>>(saved)[2].Discontinuity);
+                }
+            });
             Test("SQL login lockout after five wrong passwords", () => { for(int i=0;i<5;i++) Throws<UnauthorizedAccessException>(()=>auth.Authenticate("doctor","wrong")); Throws<UnauthorizedAccessException>(()=>auth.Authenticate("doctor","Valid-test-password1")); });
             Test("SQL demo account is gated by configuration", () => { Throws<UnauthorizedAccessException>(()=>auth.OpenDemoSession(false)); Equal(0,Scalar(connection,"SELECT COUNT(*) FROM dbo.DoctorAccounts WHERE Username=N'__rehabtrack_demo__'")); });
             DoctorSession demo=null;

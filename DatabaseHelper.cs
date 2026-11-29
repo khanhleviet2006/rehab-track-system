@@ -94,45 +94,5 @@ namespace AngleMonitorWPF
                 return -1;
             }
         }
-        public static int CreateNewSession()
-        {
-            if (GlobalData.CurrentUserId == -1)
-            {
-                return -1;
-            }
-            string query = @"INSERT INTO dbo.TrainingSessions (UserId, StartTime) 
-                             OUTPUT INSERTED.SessionId 
-                             VALUES (@UserId, GETDATE())";
-
-            using (SqlCommand cmd = new SqlCommand(query))
-            {
-                cmd.Parameters.AddWithValue("@UserId", GlobalData.CurrentUserId);
-
-                return ExecuteScalar(cmd);
-            }
-        }
-        public static void SaveSessionData(int sessionId, int reps, double peakRom, double avgRom, string chartDataJson)
-        {
-            if (sessionId == -1) return;
-
-            string query = @"UPDATE dbo.TrainingSessions 
-                             SET EndTime = GETDATE(), 
-                                 TotalReps = @Reps, 
-                                 PeakROM = @PeakRom, 
-                                 AvgROM = @AvgRom,
-                                 ChartDataJson = @JsonData 
-                             WHERE SessionId = @SessionId";
-
-            using (SqlCommand cmd = new SqlCommand(query))
-            {
-                cmd.Parameters.AddWithValue("@SessionId", sessionId);
-                cmd.Parameters.AddWithValue("@Reps", reps);
-                cmd.Parameters.AddWithValue("@PeakRom", peakRom);
-                cmd.Parameters.AddWithValue("@AvgRom", avgRom);
-                cmd.Parameters.AddWithValue("@JsonData", chartDataJson);
-
-                ExecuteNonQuery(cmd);
-            }
-        }
     }
 }

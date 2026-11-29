@@ -63,6 +63,7 @@ namespace AngleMonitorWPF.Rom
     public sealed class RomSample
     {
         public double Time { get; set; }
+        public bool Discontinuity { get; set; }
         public double Angle { get; set; }
     }
 

@@ -864,6 +864,7 @@ class Game {
 
   _handleKey(e) {
     const step = 5;
+    if (window.chrome?.webview) return;
     if (e.key === 'ArrowUp')   this.receiveAngle(Math.min(this.elbowAngle + step, 140));
     if (e.key === 'ArrowDown') this.receiveAngle(Math.max(this.elbowAngle - step, 0));
     if (e.key === 'r' || e.key === 'R') this.restartGame();
@@ -887,6 +888,9 @@ class Game {
   }
 
   _update() {
+    if (window.chrome?.webview && performance.now() - (this.lastLiveAngle ?? -Infinity) > 750) {
+      this.isPaused = true;
+    }
     if (this.state !== 'playing' || this.isPaused) return;
     
     this.frame++;
@@ -1190,6 +1194,19 @@ if (window.chrome && window.chrome.webview) {
 }
 
 // 2. Fallback (Dự phòng cho ExecuteScriptAsync nếu C# vẫn dùng)
+window.rehabLiveAngle = function(angle, discontinuity) {
+  const game = window.gameInstance;
+  if (!game || !Number.isFinite(angle)) return;
+  const now = performance.now();
+  if (discontinuity || now - (game.lastLiveAngle ?? -Infinity) > 750) {
+    game.metrics._phase = 'waiting';
+    game.metrics._peakThisFlex = 0;
+  }
+  game.lastLiveAngle = now;
+  game.isPaused = false;
+  game.receiveAngle(angle);
+};
+
 window.updateAngle = function(angle) {
   if (window.gameInstance) {
     window.gameInstance.receiveAngle(angle);

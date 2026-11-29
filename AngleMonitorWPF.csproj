@@ -131,6 +131,7 @@
     </Reference>
     <Reference Include="System" />
     <Reference Include="System.Configuration" />
+    <Reference Include="System.Management" />
     <Reference Include="netstandard" />
     <Reference Include="System.Buffers, Version=4.0.5.0, Culture=neutral, PublicKeyToken=cc7b13ffcd2ddd51, processorArchitecture=MSIL">
       <HintPath>packages\System.Buffers.4.6.1\lib\net462\System.Buffers.dll</HintPath>
@@ -185,6 +186,11 @@
       <SubType>Designer</SubType>
     </ApplicationDefinition>
     <Compile Include="DataOptimizer.cs" />
+    <Compile Include="Communication\SerialFrameParser.cs" />
+    <Compile Include="Communication\SimulationInput.cs" />
+    <Compile Include="Communication\BluetoothSppConnection.cs" />
+    <Compile Include="Processing\TrainingCapture.cs" />
+    <Compile Include="Processing\RealtimeAnglePlot.cs" />
     <Compile Include="Rom\RomModels.cs" />
     <Compile Include="Rom\RomMilestoneService.cs" />
     <Compile Include="Rom\PasswordHasher.cs" />
@@ -196,6 +202,7 @@
     <Page Include="DoctorWorkspaceWindow.xaml"><Generator>MSBuild:Compile</Generator><SubType>Designer</SubType></Page>
     <Page Include="DoctorLoginWindow.xaml"><Generator>MSBuild:Compile</Generator><SubType>Designer</SubType></Page>
     <Compile Include="RehabSession.cs" />
+    <Compile Include="TrainingSessionStore.cs" />
     <Compile Include="DeviceSettings.cs" />
     <Compile Include="AnalysisTab.xaml.cs">
       <DependentUpon>AnalysisTab.xaml</DependentUpon>

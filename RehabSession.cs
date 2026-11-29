@@ -1,4 +1,5 @@
-﻿using System.Collections.Generic; // Bắt buộc phải có để dùng List<>
+﻿using System.Text.Json.Serialization;
+using System.Collections.Generic; // Bắt buộc phải có để dùng List<>
 
 namespace AngleMonitorWPF
 {
@@ -6,6 +7,8 @@ namespace AngleMonitorWPF
     public class SessionDataPoint
     {
         public double Time { get; set; }  // Trục X: Thời gian (giây)
+        [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+        public bool Discontinuity { get; set; }
         public double Angle { get; set; } // Trục Y: Góc gập (độ)
     }
 

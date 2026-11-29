@@ -48,7 +48,7 @@ namespace AngleMonitorWPF.Rom
             for (int i = 0; i < e.Samples.Count; i++)
             {
                 var s = e.Samples[i];
-                if (s == null || !Finite(s.Angle) || s.Angle < 0 || s.Angle > 180 || !Finite(s.Time) || s.Time < 0 ||
+                if (s == null || (i > 0 && s.Discontinuity) || !Finite(s.Angle) || s.Angle < 0 || s.Angle > 180 || !Finite(s.Time) || s.Time < 0 ||
                     (i > 0 && (s.Time <= e.Samples[i - 1].Time || s.Time - e.Samples[i - 1].Time > m.MaxSampleGapSeconds)))
                     return Insufficient("Mẫu không hợp lệ, thời gian không tăng hoặc có khoảng mất mẫu vượt giới hạn.");
             }

@@ -12,6 +12,8 @@
  <ItemGroup>
   <Compile Include="..\Rom\*.cs" Link="Rom\%(Filename)%(Extension)"/>
   <Compile Include="Program.cs"/>
+  <Compile Include="..\TrainingSessionStore.cs" Link="TrainingSessionStore.cs"/>
+  <Compile Include="..\RehabSession.cs" Link="RehabSession.cs"/>
   <PackageReference Include="System.Data.SqlClient" Version="4.9.1"/>
   <PackageReference Include="System.Text.Json" Version="8.0.5"/>
  </ItemGroup>

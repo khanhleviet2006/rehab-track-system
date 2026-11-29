@@ -2,6 +2,9 @@
 {
     public static class DeviceSettings
     {
+        public static string BluetoothComPort { get; set; } = "";
+        public static double InterruptionSeconds { get; set; } = 0.75;
+        public static double ReconnectSeconds { get; set; } = 4;
         public static double MinAngleLimit { get; set; } = 10.0;
         public static double MaxAngleLimit { get; set; } = 130.0;
         public static double TargetThreshold { get; set; } = 60.0;

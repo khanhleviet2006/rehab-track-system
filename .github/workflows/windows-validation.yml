@@ -27,6 +27,10 @@ jobs:
         run: |
           & .\tests\bin\Release\net48\RehabTrack.Rom.Tests.exe
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Run SPP and replay tests
+        run: dotnet run --project tests/Realtime/RehabTrack.Realtime.Tests.csproj -c Release
+      - name: Run WebView2 game bridge test
+        run: node --test tests/Realtime/game-bridge.test.js
       - name: Render WPF previews with illustrative data
         shell: powershell
         run: powershell.exe -NoProfile -STA -File tools/Preview-Workspace.ps1

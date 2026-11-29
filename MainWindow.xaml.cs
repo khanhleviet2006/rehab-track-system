@@ -1,610 +1,444 @@
-﻿using LiveCharts;
-using LiveCharts.Defaults;
+using AngleMonitorWPF.Realtime;
+using LiveCharts;
 using Microsoft.Web.WebView2.Core;
+using Microsoft.Win32;
 using System;
-using System.Collections.Concurrent;
-using System.Collections.Generic;
 using System.ComponentModel;
-using System.Data;
-using System.Data.SqlClient;
+using System.Diagnostics;
+using System.Globalization;
 using System.IO;
-using System.IO.Ports;
-using System.Linq;
 using System.Text.Json;
+using System.Threading;
 using System.Threading.Tasks;
 using System.Windows;
-using System.Windows.Controls;
-using System.Windows.Input;
 using System.Windows.Media;
 using System.Windows.Threading;
-using System.Globalization;
-using System.Text.RegularExpressions;
-using System.Globalization;
 
 namespace AngleMonitorWPF
 {
-    public partial class MainWindow : Window, INotifyPropertyChanged
+    public partial class MainWindow : Window
     {
-        private string _serialBuffer = "";
-        private double _lastSentAngleToGame = -999.0;
+        private readonly int patientId = GlobalData.CurrentUserId;
+        private readonly DispatcherTimer uiTimer;
+        private readonly PlotSample[] plot = new PlotSample[TrainingCapture.Capacity];
+        private readonly int[] bins = new int[8];
+        private CancellationTokenSource stop;
+        private Task receiver;
+        private BluetoothSppConnection link;
+        private TrainingCapture capture;
+        private bool pendingSave, stopping, closing, closed, allowClose, simulation;
+        private bool gameMode, userPaused, gameReady, gameBusy, finishGame;
+        private Task gameInitialization;
+        private long lastGameSend, lastGameSample, lastUiSample, uILatencyCount;
+        private double uILatencySum, uILatencyMax;
+        private bool wasPlotActive;
+        private double plotEnd;
+        private double lastUpper = double.NaN, lastLower = double.NaN;
 
-        private double _axisMax;
-        private double _axisMin;
-
-        public double AxisMax
-        {
-            get { return _axisMax; }
-            set { _axisMax = value; OnPropertyChanged("AxisMax"); }
-        }
-        public double AxisMin
-        {
-            get { return _axisMin; }
-            set { _axisMin = value; OnPropertyChanged("AxisMin"); }
-        }
-
-        public event PropertyChangedEventHandler PropertyChanged;
-        protected virtual void OnPropertyChanged(string propertyName)
-        {
-            PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(propertyName));
-        }
-
-        // --- BIẾN TỐI ƯU LUỒNG DỮ LIỆU ---
-        private bool isGamePaused = true;
-        private ConcurrentQueue<(double Angle, double Time)> _dataQueue = new ConcurrentQueue<(double, double)>();
-        private Queue<double> _smoothingBuffer = new Queue<double>();
-        private const int SMOOTHING_WINDOW = 2;
-        private int _sampleCounter = 0;
-        private readonly int DOWN_SAMPLE_FACTOR = 3;
-        private DispatcherTimer _uiUpdateTimer;
-        private DispatcherTimer _stopwatchTimer;
-        private TimeSpan _elapsedTime;
-        private double _tempAngle = 0;
-        private bool _hasAngle = false;
-        private SerialPort _serialPort;
-        private bool _isConnected = false;
-        private RehabSession _currentSession;
-
-        // --- THUẬT TOÁN PEAK-TO-VALLEY STATE ---
-        private double _peak = double.MinValue;
-        private double _valley = double.MaxValue;
-        private bool _lookingForValley = false;
-
-        // --- REPS & HISTOGRAM ---
-        private int _repCount = 0;
-        private List<double> _sessionMaxAngles = new List<double>();
-        private double _sessionMaxSpeed = 0;
-
-        // --- GIẢ LẬP & THỜI GIAN ---
-        private DispatcherTimer _simTimer;
-        private double _simTimeCounter = 0;
-        private Random _rnd = new Random();
-        private DateTime _startTime = DateTime.MinValue;
-
-        // --- LIVECHARTS BINDING ---
-        public ChartValues<ObservablePoint> AngleValues { get; set; }
-        public ChartValues<ObservablePoint> UpperThresholdValues { get; set; }
-        public ChartValues<ObservablePoint> LowerThresholdValues { get; set; }
-        public ChartValues<int> HistogramValues { get; set; }
-        public string[] HistogramLabels { get; set; }
-        public Func<double, string> TimeFormatter { get; set; }
+        public ChartValues<int> HistogramValues { get; } = new ChartValues<int> { 0, 0, 0, 0, 0, 0, 0, 0 };
+        public string[] HistogramLabels { get; } = new[] { "0-20°", "20-40°", "40-60°", "60-80°", "80-100°", "100-120°", "120-140°", "140-150°" };
 
         public MainWindow()
         {
             InitializeComponent();
-
-            AngleValues = new ChartValues<ObservablePoint>();
-            UpperThresholdValues = new ChartValues<ObservablePoint>();
-            LowerThresholdValues = new ChartValues<ObservablePoint>();
-            TimeFormatter = value => value.ToString("0") + "s";
-
-            HistogramValues = new ChartValues<int> { 0, 0, 0, 0, 0, 0, 0, 0 };
-            HistogramLabels = new[] { "0-20°", "20-40°", "40-60°", "60-80°", "80-100°", "100-120°", "120-140°", "140-150°" };
-            AxisMax = 10;
-            AxisMin = 0;
-
             DataContext = this;
-
-            // KHỞI TẠO WEBVIEW2 (TRÒ CHƠI)
-            InitializeWebViewAsync();
-
-            _stopwatchTimer = new DispatcherTimer();
-            _stopwatchTimer.Interval = TimeSpan.FromSeconds(1);
-            _stopwatchTimer.Tick += (s, e) =>
-            {
-                _elapsedTime = _elapsedTime.Add(TimeSpan.FromSeconds(1));
-                txtSessionTime.Text = _elapsedTime.ToString(@"hh\:mm\:ss");
-            };
-
-            _uiUpdateTimer = new DispatcherTimer();
-            _uiUpdateTimer.Interval = TimeSpan.FromMilliseconds(16);
-            _uiUpdateTimer.Tick += ProcessQueueToUI;
-            _uiUpdateTimer.Start();
+            uiTimer = new DispatcherTimer(DispatcherPriority.Background) { Interval = TimeSpan.FromMilliseconds(33) };
+            uiTimer.Tick += UpdateUi;
+            uiTimer.Start();
+            Closing += OnClosing;
+            Closed += OnClosed;
         }
 
-        // --- KHỞI TẠO VÀ XỬ LÝ SỰ KIỆN WEBVIEW2 (GAME) ---
-        private async void InitializeWebViewAsync()
+        private void StartConnection(int simulationRate = 0)
         {
-            try
-            {
-                await webViewGame.EnsureCoreWebView2Async(null);
-                string defaultGamePath = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "Game", "game_dynamic.html");
-                if (File.Exists(defaultGamePath))
-                {
-                    webViewGame.CoreWebView2.Navigate(defaultGamePath);
-                }
-                else
-                {
-                    webViewGame.CoreWebView2.NavigateToString("<html><body><h2>Không tìm thấy file Game!</h2><p>Vui lòng copy thư mục 'Game' vào thư mục Debug của phần mềm.</p></body></html>");
-                }
-                webViewGame.CoreWebView2.WebMessageReceived += CoreWebView2_WebMessageReceived;
-            }
-            catch (Exception ex)
-            {
-                MessageBox.Show("Lỗi khởi tạo WebView2: " + ex.Message);
-            }
-        }
-
-        private void CalculateReps(double angle)
-        {
-            if (_peak == double.MinValue && _valley == double.MaxValue)
-            {
-                _peak = angle;
-                _valley = angle;
-            }
-            double currentNoiseMargin = DeviceSettings.NoiseMargin;
-            double currentMinDelta = DeviceSettings.MinDeltaForRep;
-
-            if (!_lookingForValley)
-            {
-                if (angle > _peak)
-                {
-                    _peak = angle;
-                }
-                else if (_peak - angle >= currentNoiseMargin)
-                {
-                    _valley = angle;
-                    _lookingForValley = true;
-                }
-            }
-            else
-            {
-                if (angle < _valley)
-                {
-                    _valley = angle;
-                }
-                else if (angle - _valley >= currentNoiseMargin)
-                {
-                    double delta = _peak - _valley;
-                    if (delta >= currentMinDelta)
-                    {
-                        _repCount++;
-                        Dispatcher.Invoke(() =>
-                        {
-                            txtReps.Text = _repCount.ToString();
-                        });
-
-                        _sessionMaxAngles.Add(_peak);
-                        int index = Math.Max(0, Math.Min(7, (int)(_peak / 20.0)));
-                        HistogramValues[index]++;
-                    }
-
-                    _peak = angle;
-                    _valley = double.MaxValue;
-                    _lookingForValley = false;
-                }
-            }
-        }
-
-        private void CoreWebView2_WebMessageReceived(object sender, CoreWebView2WebMessageReceivedEventArgs e)
-        {
-            string jsonResult = e.TryGetWebMessageAsString();
-            MessageBox.Show("Bài tập Game đã hoàn thành!\nDữ liệu nhận được: " + jsonResult, "Thông báo hệ thống", MessageBoxButton.OK, MessageBoxImage.Information);
-        }
-
-        private async void Mode_Changed(object sender, RoutedEventArgs e)
-        {
-            if (chartAngle == null || webViewGame == null) return;
-
-            if (rbClinicalMode.IsChecked == true)
-            {
-                chartAngle.Visibility = Visibility.Visible;
-                webViewGame.Visibility = Visibility.Collapsed;
-                if (cboGameType != null) cboGameType.Visibility = Visibility.Collapsed;
-
-                if (_isConnected && _stopwatchTimer != null && !_stopwatchTimer.IsEnabled)
-                {
-                    _stopwatchTimer.Start();
-                }
-            }
-            else if (rbGameMode.IsChecked == true)
-            {
-                chartAngle.Visibility = Visibility.Collapsed;
-                webViewGame.Visibility = Visibility.Visible;
-                if (cboGameType != null) cboGameType.Visibility = Visibility.Collapsed;
-
-                if (_isConnected && webViewGame.CoreWebView2 != null)
-                {
-                    await webViewGame.CoreWebView2.ExecuteScriptAsync("window.startGame();");
-                    isGamePaused = false;
-
-                    if (btnPauseResumeGame != null)
-                    {
-                        btnPauseResumeGame.Content = "⏸ Tạm dừng Game";
-                        btnPauseResumeGame.Background = new SolidColorBrush((Color)ColorConverter.ConvertFromString("#F59E0B"));
-                    }
-                }
-            }
-        }
-
-        private async Task<string> AutoFindBluetoothPortAsync()
-        {
-            return await Task.Run(() =>
-            {
-                string[] danhSachCong = SerialPort.GetPortNames();
-                foreach (string port in danhSachCong)
-                {
-                    
-                    try
-                    {
-                        using (SerialPort testPort = new SerialPort(port, 115200))
-                        {
-                            testPort.ReadTimeout = 1000; 
-                            testPort.Open();
-
-                            for (int i = 0; i < 5; i++)
-                            {
-                                string data = testPort.ReadLine().Trim();
-                                if (string.IsNullOrEmpty(data)) continue;
-
-                                
-                                if (double.TryParse(data, NumberStyles.Any, CultureInfo.InvariantCulture, out double testAngle))
-                                {
-                                    if (testAngle >= -180 && testAngle <= 180)
-                                    {
-                                        return port;
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    catch { continue; }
-                }
-                return null;
-            });
-        }
-
-        private void btnOpenSettings_Click(object sender, RoutedEventArgs e)
-        {
-            SettingsWindow settings = new SettingsWindow();
-            settings.ShowDialog();
+            var session = new TrainingCapture(DeviceSettings.MinDeltaForRep, DeviceSettings.NoiseMargin);
+            simulation = simulationRate > 0;
+            var connection = new BluetoothSppConnection(DeviceSettings.InterruptionSeconds, DeviceSettings.ReconnectSeconds,
+                simulation ? new Func<string, ISerialInput>(_ => new SimulationInput(simulationRate)) : null);
+            var cancellation = new CancellationTokenSource();
+            string port = simulation ? "COM1" : DeviceSettings.BluetoothComPort;
+            plotEnd = 0;
+            capture = session;
+            link = connection;
+            stop = cancellation;
+            pendingSave = true;
+            userPaused = false;
+            btnPauseResumeGame.Content = "⏸ Tạm dừng Game";
+            finishGame = false;
+            gameWasRunning = false;
+            lastGameSegment = long.MinValue;
+            lastGameSend = lastGameSample = lastUiSample = uILatencyCount = 0;
+            uILatencySum = uILatencyMax = 0;
+            txtAngle.Text = "--";
+            capture.SetGamePaused(gameMode && userPaused);
+            chartAngle.Present(plot, 0, 0, DeviceSettings.TargetThreshold, DeviceSettings.MinAngleLimit + 10);
+            txtStatus.Text = simulation ? "● Đang mở mô phỏng..." : "● Đang mở cổng Bluetooth...";
+            btnStartStop.Content = "⏹ Ngắt kết nối";
+            btnStartStop.Background = Brushes.IndianRed;
+            // A bounded lifetime owns the serial handle, including during reconnect.
+            CancellationToken token = cancellation.Token;
+            receiver = Task.Run(() => connection.Run(port, session, token));
         }
 
         private async void btnStartStop_Click(object sender, RoutedEventArgs e)
         {
+            if (stopping || closing) return;
+            if (!pendingSave) StartConnection();
+            else await StopAndSaveAsync();
+        }
+
+        private async Task<bool> StopAndSaveAsync()
+        {
+            if (!pendingSave) return true;
+            if (stopping) return false;
+            stopping = true;
+            btnStartStop.IsEnabled = false;
             try
             {
-                if (!_isConnected)
+                if (stop != null)
                 {
-                    Mouse.OverrideCursor = Cursors.Wait;
-                    txtStatus.Text = "● Đang quét tìm thiết bị Bluetooth...";
-                    btnStartStop.IsEnabled = false;
-                    string congTuDong = await AutoFindBluetoothPortAsync();
-
-                    Mouse.OverrideCursor = null;
-                    btnStartStop.IsEnabled = true;
-
-                    if (string.IsNullOrEmpty(congTuDong))
-                    {
-                        MessageBox.Show("Không tìm thấy mạch đo! Vui lòng kiểm tra lại:\n1. Mạch đã được bật nguồn chưa?\n2. Đã ghép đôi Bluetooth với máy tính chưa?", "Lỗi kết nối", MessageBoxButton.OK, MessageBoxImage.Warning);
-                        txtStatus.Text = "● Chưa kết nối";
-                        return;
-                    }
-                    AngleValues.Clear();
-                    UpperThresholdValues.Clear();
-                    LowerThresholdValues.Clear();
-                    AxisMax = 10;
-                    AxisMin = 0;
-
-                    _startTime = DateTime.Now;
-                    _currentSession = new RehabSession();
-                    _currentSession.SessionId = DatabaseHelper.CreateNewSession();
-
-                    _serialPort = new SerialPort(congTuDong, 115200);
-                    _serialPort.DataReceived += SerialPort_DataReceived;
-                    _serialPort.Open();
-
-                    _isConnected = true;
-                    btnStartStop.Content = "⏹ Ngắt kết nối";
-                    btnStartStop.Background = new SolidColorBrush((Color)ColorConverter.ConvertFromString("#EF4444"));
-                    txtStatus.Text = "● Đã kết nối tự động qua " + congTuDong;
-
-                    _elapsedTime = TimeSpan.Zero;
-                    txtSessionTime.Text = "00:00:00";
-                    _stopwatchTimer.Start();
-
-                    if (rbGameMode.IsChecked == true)
-                    {
-                        btnPauseResumeGame.Visibility = Visibility.Visible;
-                        if (webViewGame != null && webViewGame.CoreWebView2 != null)
-                        {
-                            await webViewGame.CoreWebView2.ExecuteScriptAsync("window.startGame();");
-                            isGamePaused = false;
-                            btnPauseResumeGame.Content = "⏸ Tạm dừng Game";
-                            btnPauseResumeGame.Background = new SolidColorBrush((Color)ColorConverter.ConvertFromString("#F59E0B"));
-                        }
-                    }
+                    stop.Cancel();
+                    txtStatus.Text = simulation ? "● Đang dừng mô phỏng..." : "● Đang đóng cổng Bluetooth...";
+                    await receiver;
+                    stop.Dispose();
+                    stop = null;
+                    receiver = null;
+                    finishGame = gameMode && gameReady && !simulation;
                 }
-                else
+
+                var summary = capture.Read(null, null);
+                if (summary.Omitted > 0)
+                    throw new InvalidOperationException("Buổi tập vượt giới hạn thu mẫu. Bản ghi thiếu mẫu chưa được lưu.");
+                if (!simulation && summary.ActiveTime >= 5 && summary.Reps > 0)
                 {
-                    // 1. NGẮT KẾT NỐI VÀ DỪNG THỜI GIAN
-                    if (_serialPort != null && _serialPort.IsOpen)
-                    {
-                        _serialPort.Close();
-                    }
-                    if (webViewGame != null && webViewGame.CoreWebView2 != null)
-                    {
-                        await webViewGame.CoreWebView2.ExecuteScriptAsync("window.stopGame();");
-                    }
-
-                    _isConnected = false;
-                    _stopwatchTimer.Stop();
-
-                    // --- BẮT ĐẦU PHẦN THÊM MỚI: CHẶN LƯU DỮ LIỆU RÁC ---
-                    if (_repCount == 0 || _elapsedTime.TotalSeconds < 5)
-                    {
-                        // Nếu chưa tập được Rep nào, hoặc thời gian tập dưới 5 giây -> Không lưu
-                        MessageBox.Show("Buổi tập quá ngắn hoặc chưa hoàn thành lượt lặp (Rep) nào.\nHệ thống sẽ hủy kết quả này để không làm rác bệnh án.", "Đã hủy lưu kết quả", MessageBoxButton.OK, MessageBoxImage.Information);
-                    }
-                    else
-                    {
-
-                        try
-                        {
-                            if (_currentSession != null && _currentSession.ChartData != null && _currentSession.ChartData.Count > 0)
-                            {
-
-                                double peakRom = _currentSession.ChartData.Max(d => d.Angle);
-                                double avgRom = _currentSession.ChartData.Average(d => d.Angle);
-
-
-                                string chartDataJson = System.Text.Json.JsonSerializer.Serialize(_currentSession.ChartData);
-
-                                DatabaseHelper.SaveSessionData(
-                                    _currentSession.SessionId,
-                                    _repCount,
-                                    Math.Round(peakRom, 1),
-                                    Math.Round(avgRom, 1),
-                                    chartDataJson
-                                );
-                            }
-                        }
-                        catch (Exception dbEx)
-                        {
-                            MessageBox.Show("Lỗi khi lưu phiên tập: " + dbEx.Message, "Lỗi DB", MessageBoxButton.OK, MessageBoxImage.Error);
-                        }
-                    }
-
-                    btnStartStop.Content = "▶ Kết nối Bluetooth"; // Đổi lại text cho giống XAML gốc
-                    btnStartStop.Background = new SolidColorBrush((Color)ColorConverter.ConvertFromString("#10B981"));
-                    txtStatus.Text = "● Đã ngắt kết nối";
-                    btnPauseResumeGame.Visibility = Visibility.Collapsed;
+                    txtStatus.Text = "● Đang lưu buổi tập...";
+                    var session = capture;
+                    var payload = await Task.Run(() => SerializeSession(session));
+                    await TrainingSessionStore.InsertCompletedSessionAsync(DatabaseHelper.GetConnection, patientId, session.StartedAt, session.LastSampleAt,
+                        summary.Reps, payload.Peak, payload.Average, payload.Json);
                 }
+                pendingSave = false;
+                txtStatus.Text = simulation ? "● Đã dừng mô phỏng. Dữ liệu chưa ghi vào hồ sơ." :
+                    summary.Reps == 0 || summary.ActiveTime < 5
+                        ? "● Đã ngắt. Buổi tập dưới 5 giây hoặc chưa có lượt lặp."
+                        : "● Đã ngắt. Đã lưu buổi tập.";
+                btnStartStop.Content = "▶ Kết nối Bluetooth";
+                btnStartStop.Background = Brushes.SeaGreen;
+                return true;
             }
             catch (Exception ex)
             {
-                Mouse.OverrideCursor = null;
+                btnStartStop.Content = "Thử lưu lại";
+                txtStatus.Text = "● Chưa lưu buổi tập";
+                MessageBox.Show(this, ex.Message, "Lỗi lưu buổi tập", MessageBoxButton.OK, MessageBoxImage.Error);
+                return false;
+            }
+            finally
+            {
+                stopping = false;
                 btnStartStop.IsEnabled = true;
-                MessageBox.Show("Có lỗi xảy ra: " + ex.Message);
             }
         }
-        private void SerialPort_DataReceived(object sender, SerialDataReceivedEventArgs e)
+
+        private static (double Peak, double Average, string Json) SerializeSession(TrainingCapture session)
+        {
+            double peak = double.MinValue, sum = 0;
+            foreach (var sample in session.Samples)
+            {
+                peak = Math.Max(peak, sample.Angle);
+                sum += sample.Angle;
+            }
+            return (Math.Round(peak, 1), Math.Round(sum / session.Samples.Count, 1),
+                JsonSerializer.Serialize(session.Samples));
+        }
+
+        private void UpdateUi(object sender, EventArgs e)
+        {
+            var state = link?.Read() ?? default(LinkSnapshot);
+            var snapshot = capture?.Read(gameMode ? null : plot, bins) ?? default(CaptureSnapshot);
+            long now = Stopwatch.GetTimestamp();
+            double age = snapshot.Count > 0 ? TrainingCapture.Seconds(now - snapshot.Latest.Received) : double.PositiveInfinity;
+            bool fresh = stop != null && !stopping && state.State == LinkState.Connected &&
+                age < link.InterruptionSeconds;
+            if (stop != null && !stopping)
+            {
+                LinkState displayState = state.State == LinkState.Connected && !fresh ? LinkState.DataInterrupted : state.State;
+                txtStatus.Text = snapshot.Received >= TrainingCapture.SessionLimit
+                    ? "● Đã đạt giới hạn thu mẫu. Nhấn ngắt để lưu buổi tập."
+                    : simulation ? "● Mô phỏng · " + displayState : StatusLabel(displayState, state.Port);
+                if (state.State == LinkState.Error && receiver.IsCompleted && snapshot.Received == 0)
+                {
+                    stop.Dispose();
+                    stop = null;
+                    receiver = null;
+                    pendingSave = false;
+                    btnStartStop.Content = "▶ Kết nối Bluetooth";
+                    btnStartStop.Background = Brushes.SeaGreen;
+                }
+            }
+            if (snapshot.Count > 0)
+            {
+                txtAngle.Text = snapshot.Latest.Data.Angle.ToString("F0");
+                if (snapshot.Latest.Received != lastUiSample)
+                {
+                    lastUiSample = snapshot.Latest.Received;
+                    uILatencyCount++;
+                    uILatencySum += age * 1000;
+                    uILatencyMax = Math.Max(uILatencyMax, age * 1000);
+                }
+            }
+            txtStaleAngle.Visibility = snapshot.Count > 0 && !fresh ? Visibility.Visible : Visibility.Collapsed;
+            txtReps.Text = snapshot.Reps.ToString();
+            txtSessionTime.Text = TimeSpan.FromSeconds(snapshot.ActiveTime).ToString(@"hh\:mm\:ss");
+            for (int i = 0; i < bins.Length; i++)
+                if (HistogramValues[i] != bins[i]) HistogramValues[i] = bins[i];
+
+            if (!gameMode)
+            {
+                double upper = DeviceSettings.TargetThreshold, lower = DeviceSettings.MinAngleLimit + 10;
+                bool animate = snapshot.Count > 0 && age < 10 && stop != null;
+                if (animate || wasPlotActive || upper != lastUpper || lower != lastLower)
+                {
+                    double end = snapshot.Count == 0 ? 0 : snapshot.Latest.Data.Time + Math.Min(age, 10);
+                    plotEnd = Math.Max(plotEnd, end);
+                    chartAngle.Present(plot, snapshot.Count, plotEnd, upper, lower);
+                }
+                wasPlotActive = animate;
+                lastUpper = upper;
+                lastLower = lower;
+            }
+
+            btnPauseResumeGame.Visibility = gameMode ? Visibility.Visible : Visibility.Collapsed;
+            btnPauseResumeGame.IsEnabled = fresh && gameReady;
+            PumpGameAsync(snapshot, fresh, now);
+        }
+
+        private static string StatusLabel(LinkState state, string port)
+        {
+            switch (state)
+            {
+                case LinkState.Connecting: return "● Đang tìm luồng Bluetooth...";
+                case LinkState.Connected: return "● Đang nhận dữ liệu qua " + port;
+                case LinkState.DataInterrupted: return "● Gián đoạn dữ liệu · " + port;
+                case LinkState.Reconnecting: return "● Đang kết nối lại · " + port;
+                case LinkState.Error: return "● Lỗi COM. Kiểm tra Cài đặt nâng cao.";
+                default: return "● Đã ngắt kết nối";
+            }
+        }
+
+        private async void Mode_Changed(object sender, RoutedEventArgs e)
+        {
+            if (uiTimer == null || rbClinicalMode == null || rbGameMode == null) return;
+            gameMode = rbGameMode.IsChecked == true;
+            chartAngle.Visibility = gameMode ? Visibility.Collapsed : Visibility.Visible;
+            webViewGame.Visibility = gameMode ? Visibility.Visible : Visibility.Collapsed;
+            if (cboGameType != null) cboGameType.Visibility = Visibility.Collapsed;
+            capture?.SetGamePaused(gameMode && userPaused);
+            if (!gameMode)
+            {
+                wasPlotActive = true;
+                return;
+            }
+            if (gameInitialization == null) gameInitialization = InitializeGameAsync();
+            await gameInitialization;
+        }
+
+        private async Task InitializeGameAsync()
         {
             try
             {
-                while (_serialPort.BytesToRead > 0)
-                {
-                    string line = _serialPort.ReadLine().Trim();
-                    if (string.IsNullOrEmpty(line)) continue;
-
-                    // Đọc trực tiếp con số, không cần Split hay Regex
-                    if (double.TryParse(line, NumberStyles.Any, CultureInfo.InvariantCulture, out double rawAngle))
-                    {
-                        _smoothingBuffer.Enqueue(rawAngle);
-                        if (_smoothingBuffer.Count > SMOOTHING_WINDOW)
-                        {
-                            _smoothingBuffer.Dequeue();
-                        }
-                        double smoothedAngle = _smoothingBuffer.Average();
-                        double time = (DateTime.Now - _startTime).TotalSeconds;
-
-                        // Chỉ lưu Góc và Thời gian
-                        _dataQueue.Enqueue((smoothedAngle, time));
-
-                        _tempAngle = smoothedAngle;
-                        _hasAngle = true;
-                    }
-                }
+                await webViewGame.EnsureCoreWebView2Async();
+                if (closed) return;
+                string path = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "game", "game_dynamic.html");
+                if (!File.Exists(path)) throw new FileNotFoundException("Không tìm thấy game/game_dynamic.html.");
+                var core = webViewGame.CoreWebView2;
+                core.WebMessageReceived += OnGameMessage;
+                core.NavigationCompleted += OnGameNavigation;
+                core.Navigate(new Uri(path).AbsoluteUri);
             }
-            catch { /* Bỏ qua nhiễu khung truyền */ }
-        }
-
-        private void ProcessQueueToUI(object sender, EventArgs e)
-        {
-            if (_dataQueue.IsEmpty) return;
-
-            var newAngles = new List<ObservablePoint>();
-            var newUppers = new List<ObservablePoint>();
-            var newLowers = new List<ObservablePoint>();
-
-            // XÓA: var newForces = new List<ObservablePoint>();
-
-            double latestAngle = 0;
-            bool hasData = false;
-            int pointsProcessed = 0;
-
-            while (pointsProcessed < 50 && _dataQueue.TryDequeue(out var dataPoint))
+            catch (Exception ex)
             {
-                hasData = true;
-                latestAngle = dataPoint.Angle;
-                pointsProcessed++;
-
-                CalculateReps(dataPoint.Angle);
-
-                _sampleCounter++;
-                if (_sampleCounter % DOWN_SAMPLE_FACTOR == 0)
-                {
-                    double targetThresh = DeviceSettings.TargetThreshold;
-                    double startRepThresh = DeviceSettings.MinAngleLimit + 10;
-                    newAngles.Add(new ObservablePoint(dataPoint.Time, dataPoint.Angle));
-                    newUppers.Add(new ObservablePoint(dataPoint.Time, targetThresh));
-                    newLowers.Add(new ObservablePoint(dataPoint.Time, startRepThresh));
-
-
-                    if (_currentSession != null)
-                    {
-                        _currentSession.ChartData.Add(new SessionDataPoint { Time = dataPoint.Time, Angle = dataPoint.Angle });
-                    }
-                }
-            }
-
-            if (hasData)
-            {
-                txtAngle.Text = latestAngle.ToString("F0");
-                if (webViewGame != null && webViewGame.CoreWebView2 != null)
-                {
-                    if (Math.Abs(latestAngle - _lastSentAngleToGame) >= 0.5)
-                    {
-                        string angleString = latestAngle.ToString(CultureInfo.InvariantCulture);
-                        webViewGame.CoreWebView2.PostWebMessageAsString(angleString);
-                        _lastSentAngleToGame = latestAngle;
-                    }
-                }
-
-                if (newAngles.Count > 0)
-                {
-                    AngleValues.AddRange(newAngles);
-                    UpperThresholdValues.AddRange(newUppers);
-                    LowerThresholdValues.AddRange(newLowers);
-
-                    if (AngleValues.Count > 500)
-                    {
-                        int overflowCount = AngleValues.Count - 500;
-                        for (int i = 0; i < overflowCount; i++)
-                        {
-                            AngleValues.RemoveAt(0);
-                            UpperThresholdValues.RemoveAt(0);
-                            LowerThresholdValues.RemoveAt(0);
-                        }
-                    }
-                }
-            }
-
-            if (_isConnected && _startTime != DateTime.MinValue)
-            {
-                double realTime = (DateTime.Now - _startTime).TotalSeconds;
-                if (realTime > 10)
-                {
-                    AxisMax = realTime;
-                    AxisMin = realTime - 10;
-                }
+                Trace.TraceError("WebView2 init: {0}", ex.GetType().Name);
+                if (!closed) MessageBox.Show(this, ex.Message, "Lỗi WebView2");
             }
         }
 
-        private async void btnPauseResumeGame_Click(object sender, RoutedEventArgs e)
+        private void OnGameNavigation(object sender, CoreWebView2NavigationCompletedEventArgs e)
         {
-            if (webViewGame == null || webViewGame.CoreWebView2 == null) return;
+            gameReady = e.IsSuccess;
+            if (!e.IsSuccess) Trace.TraceError("WebView2 navigation: {0}", e.WebErrorStatus);
+        }
 
-            if (!isGamePaused)
+        private void OnGameMessage(object sender, CoreWebView2WebMessageReceivedEventArgs e)
+        {
+            if (closed || closing) return;
+            try
             {
-                await webViewGame.CoreWebView2.ExecuteScriptAsync("pauseGame();");
-                btnPauseResumeGame.Content = "▶ Tiếp tục Game";
-                btnPauseResumeGame.Background = new SolidColorBrush((Color)ColorConverter.ConvertFromString("#10B981")); // Đổi màu xanh lá
-                isGamePaused = true;
-                if (_stopwatchTimer != null && _stopwatchTimer.IsEnabled)
-                {
-                    _stopwatchTimer.Stop();
-                }
+                MessageBox.Show(this, "Bài tập Game đã hoàn thành!\n" + e.TryGetWebMessageAsString(), "RehabTrack");
+            }
+            catch (ArgumentException ex) { Trace.TraceWarning("WebView2 message: {0}", ex.GetType().Name); }
+            catch (InvalidOperationException ex) { Trace.TraceWarning("WebView2 message: {0}", ex.GetType().Name); }
+        }
+
+        private bool gameWasRunning;
+        private long lastGameSegment;
+        private async void PumpGameAsync(CaptureSnapshot snapshot, bool fresh, long now)
+        {
+            if (closed || !gameReady || gameBusy) return;
+            bool run = gameMode && fresh && !userPaused;
+            string script;
+            if (finishGame)
+            {
+                script = "window.stopGame();";
+                finishGame = false;
+            }
+            else if (!run)
+            {
+                if (!gameWasRunning) return;
+                script = "window.pauseGame();";
             }
             else
             {
-                await webViewGame.CoreWebView2.ExecuteScriptAsync("startGame();");
-                btnPauseResumeGame.Content = "⏸ Tạm dừng Game";
-                btnPauseResumeGame.Background = new SolidColorBrush((Color)ColorConverter.ConvertFromString("#F59E0B")); // Đổi màu cam
-                isGamePaused = false;
-
-                // 2. THÊM MỚI: Kích hoạt bộ đếm giây tiếp tục chạy (nếu thiết bị vẫn đang kết nối)
-                if (_isConnected && _stopwatchTimer != null && !_stopwatchTimer.IsEnabled)
-                {
-                    _stopwatchTimer.Start();
-                }
+                if (snapshot.Latest.Received == lastGameSample || TrainingCapture.Seconds(now - lastGameSend) < 0.030) return;
+                lastGameSample = snapshot.Latest.Received;
+                lastGameSend = now;
+                bool reset = !gameWasRunning || snapshot.Latest.Segment != lastGameSegment;
+                lastGameSegment = snapshot.Latest.Segment;
+                script = "window.rehabLiveAngle(" + snapshot.Latest.Data.Angle.ToString("R", CultureInfo.InvariantCulture) +
+                    (reset ? ",true);" : ",false);");
             }
+            gameBusy = true;
+            gameWasRunning = run;
+            try { await webViewGame.CoreWebView2.ExecuteScriptAsync(script); }
+            catch (Exception ex)
+            {
+                Trace.TraceWarning("WebView2 update: {0}", ex.GetType().Name);
+                gameReady = false;
+            }
+            finally { gameBusy = false; }
+        }
+
+        private void btnPauseResumeGame_Click(object sender, RoutedEventArgs e)
+        {
+            userPaused = !userPaused;
+            capture?.SetGamePaused(gameMode && userPaused);
+            btnPauseResumeGame.Content = userPaused ? "▶ Tiếp tục Game" : "⏸ Tạm dừng Game";
         }
 
         private void btnResetReps_Click(object sender, RoutedEventArgs e)
         {
-            _repCount = 0;
-            txtReps.Text = "0";
-            for (int i = 0; i < HistogramValues.Count; i++) HistogramValues[i] = 0;
-            if (_sessionMaxAngles != null) _sessionMaxAngles.Clear();
+            if (!stopping) capture?.ResetCounters();
+        }
 
-            _peak = double.MinValue;
-            _valley = double.MaxValue;
-            _lookingForValley = false;
+        private readonly Process process = Process.GetCurrentProcess();
+        private TimeSpan previousCpu;
+        private long previousCpuSnapshot;
 
-            _sessionMaxSpeed = 0;
-            _elapsedTime = TimeSpan.Zero;
-            txtSessionTime.Text = "00:00:00";
+        private void btnOpenSettings_Click(object sender, RoutedEventArgs e)
+        {
+            var settings = new SettingsWindow(Diagnostics, ExportDiagnostics,
+                pendingSave || closing ? null : new Action<int>(StartConnection)) { Owner = this };
+            if (settings.ShowDialog() == true)
+                capture?.SetCriteria(DeviceSettings.MinDeltaForRep, DeviceSettings.NoiseMargin);
+        }
+
+        private string Diagnostics()
+        {
+            var s = capture?.Read(null, null) ?? default(CaptureSnapshot);
+            var connection = link?.Read() ?? default(LinkSnapshot);
+            double count = (double)s.Sequenced + s.Missing;
+            string loss = count > 0 ? ((double)s.Missing / count).ToString("P2") : "không có sequence";
+            process.Refresh();
+            var cpu = process.TotalProcessorTime;
+            long now = Stopwatch.GetTimestamp();
+            string cpuPercent = previousCpuSnapshot == 0 ? "—" :
+                ((cpu - previousCpu).TotalSeconds / TrainingCapture.Seconds(now - previousCpuSnapshot)
+                    / Environment.ProcessorCount).ToString("P1");
+            previousCpuSnapshot = now;
+            previousCpu = cpu;
+            return $"{(simulation ? "Mô phỏng" : connection.Port)} {connection.State}\n" +
+                $"Nhận {s.Received} | Thiếu (sequence) {s.Missing} | Khung lỗi {s.Invalid} | Trùng/sai thứ tự {s.Rejected}\n" +
+                $"Mất mẫu đo được {loss} | Tần số từ khoảng nhận liền kề {(s.Interval > 0 ? 1000 / s.Interval : 0):F1} Hz\n" +
+                $"Khoảng nhận TB {s.Interval:F2} ms | Jitter (độ lệch chuẩn) {s.Jitter:F2} ms\n" +
+                $"Gián đoạn {connection.Interruptions} | Lần thử nối lại {connection.Attempts}\n" +
+                $"Ring {s.Count}/{TrainingCapture.Capacity}, đỉnh {s.RingPeak}, tràn {s.PlotEvictions} | Mẫu vượt giới hạn lưu {s.Omitted}\n" +
+                $"Xử lý mẫu TB {s.ProcessingMs:F3} ms | Nhận đến cập nhật UI TB {(uILatencyCount == 0 ? 0 : uILatencySum / uILatencyCount):F2} ms, max {uILatencyMax:F2} ms\n" +
+                $"Lượt vẽ WPF/giây {chartAngle.RenderRate:F1} (không phải FPS đầu ra)\n" +
+                $"CPU tiến trình {cpuPercent} | RAM working set {process.WorkingSet64 / 1048576.0:F1} MiB";
+        }
+
+        private void ExportDiagnostics()
+        {
+            var dialog = new SaveFileDialog { Filter = "Văn bản|*.txt", FileName = "RehabTrack-SPP.txt" };
+            if (dialog.ShowDialog(this) != true) return;
+            try { File.WriteAllText(dialog.FileName, Diagnostics() + Environment.NewLine + link?.LogText()); }
+            catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException)
+            { MessageBox.Show(this, ex.Message, "Không xuất được chẩn đoán"); }
         }
 
         private void btnOpenAnalysis_Click(object sender, RoutedEventArgs e)
         {
-            AnalysisTab tab = new AnalysisTab();
-            tab.ShowDialog();
-        }
-        private async void OpenDoctorWorkspace_Click(object sender, RoutedEventArgs e)
-        {
-            await DoctorWorkspaceWindow.OpenAsync(this, GlobalData.CurrentUserId);
+            new AnalysisTab(patientId, null) { Owner = this }.ShowDialog();
         }
 
-        private void LoadChartData(DateTime startDate, DateTime endDate)
+        private async void OpenDoctorWorkspace_Click(object sender, RoutedEventArgs e)
         {
+            await DoctorWorkspaceWindow.OpenAsync(this, patientId);
         }
 
         private void btnBack_Click(object sender, RoutedEventArgs e)
         {
-            if (_isConnected)
-            {
-                if (_serialPort != null && _serialPort.IsOpen)
-                {
-                    _serialPort.Close();
-                }
-                _isConnected = false;
-                if (_stopwatchTimer != null) _stopwatchTimer.Stop();
-            }
+            returnToPatients = true;
+            Close();
+        }
 
-            if (_simTimer != null && _simTimer.IsEnabled)
+        private bool returnToPatients;
+        private async void OnClosing(object sender, CancelEventArgs e)
+        {
+            if (allowClose) return;
+            if (!pendingSave)
             {
-                _simTimer.Stop();
+                ShowPatientList();
+                return;
             }
+            e.Cancel = true;
+            if (closing || stopping) return;
+            closing = true;
+            await Dispatcher.Yield(DispatcherPriority.Background);
+            bool saved = await StopAndSaveAsync();
+            if (!saved && MessageBox.Show(this, "Buổi tập chưa được lưu. Đóng và bỏ buổi tập?",
+                "Buổi tập chưa lưu", MessageBoxButton.YesNo, MessageBoxImage.Warning) != MessageBoxResult.Yes)
+            {
+                closing = false;
+                returnToPatients = false;
+                return;
+            }
+            allowClose = true;
+            ShowPatientList();
+            Close();
+        }
 
-            bool isFound = false;
+        private void ShowPatientList()
+        {
+            if (!returnToPatients) return;
             foreach (Window window in Application.Current.Windows)
-            {
-                if (window is PatientSelectionWindow)
-                {
-                    window.Show();
-                    isFound = true;
-                    break;
-                }
-            }
+                if (window is PatientSelectionWindow) { window.Show(); return; }
+            new PatientSelectionWindow().Show();
+        }
 
-            if (!isFound)
+        private void OnClosed(object sender, EventArgs e)
+        {
+            closed = true;
+            uiTimer.Stop();
+            uiTimer.Tick -= UpdateUi;
+            var core = webViewGame.CoreWebView2;
+            if (core != null)
             {
-                PatientSelectionWindow patientWindow = new PatientSelectionWindow();
-                patientWindow.Show();
+                core.WebMessageReceived -= OnGameMessage;
+                core.NavigationCompleted -= OnGameNavigation;
             }
-
-            this.Close();
+            webViewGame.Dispose();
+            process.Dispose();
         }
     }
 }

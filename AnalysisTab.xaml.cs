@@ -31,6 +31,7 @@ namespace AngleMonitorWPF
         public string PeakChange { get; set; } = "";
 
         public List<ObservablePoint> ChartData { get; set; }
+        public int[] ChartHistogram { get; set; }
     }
 
     public partial class AnalysisTab : Window
@@ -160,8 +161,7 @@ namespace AngleMonitorWPF
                 if (session.ChartData != null && session.ChartData.Count > 0)
                 {
                     AngleValues.AddRange(session.ChartData);
-                    var bins = await Task.Run(() => CalculateHistogram(session.ChartData));
-                    for (int i = 0; i < 8; i++) RepDistributionValues[i] = bins[i];
+                    for (int i = 0; i < 8; i++) RepDistributionValues[i] = session.ChartHistogram[i];
                     return;
                 }
 
@@ -193,13 +193,19 @@ namespace AngleMonitorWPF
                                     if (historyData != null && historyData.Count > 0)
                                     {
                                         int step = Math.Max(1, historyData.Count / 500);
-                                        for (int i = 0; i < historyData.Count; i += step)
+                                        for (int i = 0; i < historyData.Count; i++)
                                         {
-                                            chartPoints.Add(new ObservablePoint(historyData[i].Time, historyData[i].Angle));
+                                            var point = historyData[i];
+                                            if (i > 0 && point.Discontinuity)
+                                                chartPoints.Add(new ObservablePoint(point.Time, double.NaN));
+                                            bool beforeGap = i + 1 < historyData.Count && historyData[i + 1].Discontinuity;
+                                            if (i % step == 0 || point.Discontinuity || beforeGap || i == historyData.Count - 1)
+                                                chartPoints.Add(new ObservablePoint(point.Time, point.Angle));
                                         }
 
                                         for (int i = 1; i < historyData.Count - 1; i++)
                                         {
+                                            if (historyData[i].Discontinuity || historyData[i + 1].Discontinuity) continue;
                                             double prevY = historyData[i - 1].Angle;
                                             double currY = historyData[i].Angle;
                                             double nextY = historyData[i + 1].Angle;
@@ -217,6 +223,7 @@ namespace AngleMonitorWPF
                                 });
 
                                 session.ChartData = processedResult.Points;
+                                session.ChartHistogram = processedResult.Bins;
                                 AngleValues.AddRange(processedResult.Points);
                                 for (int i = 0; i < 8; i++)
                                 {
@@ -232,25 +239,6 @@ namespace AngleMonitorWPF
                 MessageBox.Show("Lỗi tải dữ liệu biểu đồ: " + ex.Message, "Lỗi Database", MessageBoxButton.OK, MessageBoxImage.Error);
             }
             finally { _loadingSession = false; }
-        }
-        private int[] CalculateHistogram(List<ObservablePoint> points)
-        {
-            int[] bins = new int[8];
-            for (int i = 1; i < points.Count - 1; i++)
-            {
-                double prevY = points[i - 1].Y;
-                double currY = points[i].Y;
-                double nextY = points[i + 1].Y;
-
-                if (currY > prevY && currY >= nextY && currY > 15)
-                {
-                    int index = Math.Max(0, Math.Min(7, (int)(currY / 20.0)));
-                    bins[index]++;
-
-                    i += 5;
-                }
-            }
-            return bins;
         }
         private void ResetRepDistribution()
         {
